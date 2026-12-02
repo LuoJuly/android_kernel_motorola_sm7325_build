@@ -11,6 +11,11 @@ name: Build ReSukiSU boot.img (xpeng)
         required: false
         default: true
         type: boolean
+      update_upstream:
+        description: "Merge latest LineageOS upstream kernel into the branch before building"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -22,6 +27,12 @@ concurrency:
 env:
   KERNEL_REPO: https://github.com/LuoJuly/android_kernel_motorola_sm7325.git
   KERNEL_BRANCH: lineage-24.0-ReSukiSU
+  # LineageOS upstream; merged into KERNEL_BRANCH after clone (script step 0)
+  UPSTREAM_REPO: https://github.com/LineageOS/android_kernel_motorola_sm7325.git
+  # Empty = auto-derive from KERNEL_BRANCH (lineage-24.0-ReSukiSU -> lineage-24.0)
+  UPSTREAM_BRANCH: ""
+  # Conflict handling when merging upstream: ours | theirs | stop
+  UPSTREAM_CONFLICT_POLICY: ours
 
 jobs:
   build:
@@ -74,6 +85,7 @@ jobs:
           DEVICE: xpeng
           CLANG_VERSION: clang-r563880c
           UPDATE_RESUKISU: ${{ github.event_name == 'schedule' || inputs.update_resukisu }}
+          UPDATE_UPSTREAM: ${{ github.event_name == 'schedule' || inputs.update_upstream }}
         run: |
           mkdir -p scripts/ci
           cp -f "${GITHUB_WORKSPACE}/scripts/ci/"*.sh scripts/ci/

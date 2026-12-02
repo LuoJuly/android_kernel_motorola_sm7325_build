@@ -6,6 +6,12 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${ROOT_DIR}"
 
 DEVICE="${DEVICE:-xpeng}"
+UPSTREAM_REPO="${UPSTREAM_REPO:-https://github.com/LineageOS/android_kernel_motorola_sm7325.git}"
+# Empty = derive from the checked-out branch (strip -ReSukiSU / -SUSFS suffix)
+UPSTREAM_BRANCH="${UPSTREAM_BRANCH:-}"
+UPDATE_UPSTREAM="${UPDATE_UPSTREAM:-true}"
+# Conflict resolution when merging upstream: ours (keep custom kernel), theirs, stop
+UPSTREAM_CONFLICT_POLICY="${UPSTREAM_CONFLICT_POLICY:-ours}"
 CLANG_VERSION="${CLANG_VERSION:-clang-r563880c}"
 CLANG_URL="${CLANG_URL:-https://github.com/SA9990/Toolchain/releases/download/${CLANG_VERSION}/${CLANG_VERSION}.tar.gz}"
 TOOLCHAIN_DIR="${TOOLCHAIN_DIR:-${ROOT_DIR}/.ci-toolchain}"
@@ -30,6 +36,128 @@ die() { echo "[!] $*" >&2; exit 1; }
 # GitHub / mirrorbits TLS can flake on HTTP/2; prefer HTTP/1.1 + retries
 curl_get() {
   curl -L --http1.1 --retry 5 --retry-all-errors --retry-delay 3 "$@"
+}
+
+# ---------------------------------------------------------------------------
+# 0) Merge the latest LineageOS upstream commits into this branch
+# ---------------------------------------------------------------------------
+git_net() {
+  # GitHub TLS/HTTP2 can flake; force HTTP/1.1 and tolerate slow transfers
+  git -c http.version=HTTP/1.1 -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=60 "$@"
+}
+
+update_upstream() {
+  log "Sync latest LineageOS upstream"
+
+  if [[ "${UPDATE_UPSTREAM}" != "true" ]]; then
+    info "Skipped (UPDATE_UPSTREAM=false)"
+    endlog
+    return 0
+  fi
+  if ! git rev-parse --git-dir >/dev/null 2>&1; then
+    info "Not a git checkout; skipping upstream sync"
+    endlog
+    return 0
+  fi
+  case "${UPSTREAM_CONFLICT_POLICY}" in
+    ours|theirs|stop) ;;
+    *) die "UPSTREAM_CONFLICT_POLICY must be ours, theirs or stop (got '${UPSTREAM_CONFLICT_POLICY}')" ;;
+  esac
+
+  local branch upstream_branch
+  branch="$(git rev-parse --abbrev-ref HEAD)"
+  upstream_branch="${UPSTREAM_BRANCH}"
+  if [[ -z "${upstream_branch}" ]]; then
+    # lineage-24.0-ReSukiSU -> lineage-24.0 ; lineage-24.0-SUSFS -> lineage-24.0
+    upstream_branch="$(printf '%s\n' "${branch}" | sed -E 's/-(ReSukiSU|SUSFS)$//')"
+  fi
+  info "Local branch: ${branch}"
+  info "Upstream: ${UPSTREAM_REPO} (${upstream_branch})"
+
+  local remote url
+  remote=upstream
+  url="$(git remote get-url "${remote}" 2>/dev/null || true)"
+  if [[ -n "${url}" && "${url}" != "${UPSTREAM_REPO}" ]]; then
+    # 'upstream' already points elsewhere (e.g. a personal fork)
+    remote=lineageos
+    url="$(git remote get-url "${remote}" 2>/dev/null || true)"
+  fi
+  if [[ -z "${url}" ]]; then
+    git remote add "${remote}" "${UPSTREAM_REPO}"
+    info "Added remote '${remote}'"
+  elif [[ "${url}" != "${UPSTREAM_REPO}" ]]; then
+    git remote set-url "${remote}" "${UPSTREAM_REPO}"
+    info "Updated remote '${remote}' URL"
+  fi
+
+  git_net fetch --no-tags --prune "${remote}" \
+    "+refs/heads/${upstream_branch}:refs/remotes/${remote}/${upstream_branch}"
+
+  # Merge needs the common ancestor; repair shallow clones from manual runs
+  if [[ -f "$(git rev-parse --git-dir)/shallow" ]]; then
+    info "Shallow clone detected; fetching full history from origin"
+    git_net fetch --unshallow --no-tags origin 2>/dev/null || true
+  fi
+
+  local target new_commits
+  target="$(git rev-parse "refs/remotes/${remote}/${upstream_branch}")"
+
+  if git merge-base --is-ancestor "${target}" HEAD; then
+    info "Already up to date with ${remote}/${upstream_branch} (${target:0:8})"
+    UPSTREAM_SYNCED="up-to-date"
+    UPSTREAM_NEW_COMMITS=0
+  else
+    new_commits="$(git rev-list --count "HEAD..${target}")"
+    info "Upstream has ${new_commits} new commit(s); local branch is $(git rev-list --count "${target}..HEAD") ahead"
+
+    git config user.name "${GIT_AUTHOR_NAME:-github-actions}"
+    git config user.email "${GIT_AUTHOR_EMAIL:-github-actions@users.noreply.github.com}"
+
+    local stashed=0
+    if ! git diff --quiet || ! git diff --cached --quiet; then
+      info "Stashing tracked local changes for the merge"
+      git stash push --quiet -m "ci-upstream-sync" && stashed=1
+    fi
+
+    local merge_opts=()
+    case "${UPSTREAM_CONFLICT_POLICY}" in
+      ours)   merge_opts=(-X ours) ;;
+      theirs) merge_opts=(-X theirs) ;;
+      stop)   merge_opts=() ;;
+    esac
+
+    if ! git merge --no-edit -m "Merge ${remote}/${upstream_branch} into ${branch}" "${merge_opts[@]}" "${target}"; then
+      git merge --abort 2>/dev/null || true
+      if [[ "${stashed}" == "1" ]]; then
+        git stash pop --quiet 2>/dev/null || true
+      fi
+      die "Merge with ${remote}/${upstream_branch} failed; merge manually or set UPSTREAM_CONFLICT_POLICY=ours|theirs"
+    fi
+
+    if [[ "${stashed}" == "1" ]]; then
+      git stash pop --quiet || info "Stash pop conflicted; local changes kept in 'git stash list'"
+    fi
+
+    UPSTREAM_SYNCED="merged"
+    UPSTREAM_NEW_COMMITS="${new_commits}"
+    info "Merged ${new_commits} upstream commit(s) (conflict policy: ${UPSTREAM_CONFLICT_POLICY})"
+  fi
+
+  UPSTREAM_SHA="$(git rev-parse "${target}")"
+  UPSTREAM_BRANCH_USED="${upstream_branch}"
+  export UPSTREAM_SHA UPSTREAM_BRANCH_USED UPSTREAM_SYNCED UPSTREAM_NEW_COMMITS
+  gh_env UPSTREAM_SHA "${UPSTREAM_SHA}"
+  gh_env UPSTREAM_BRANCH_USED "${UPSTREAM_BRANCH_USED}"
+  gh_env UPSTREAM_SYNCED "${UPSTREAM_SYNCED}"
+  gh_env UPSTREAM_NEW_COMMITS "${UPSTREAM_NEW_COMMITS}"
+  {
+    printf 'repo=%s\n' "${UPSTREAM_REPO}"
+    printf 'branch=%s\n' "${UPSTREAM_BRANCH_USED}"
+    printf 'sha=%s\n' "${UPSTREAM_SHA}"
+    printf 'status=%s\n' "${UPSTREAM_SYNCED}"
+    printf 'new_commits=%s\n' "${UPSTREAM_NEW_COMMITS}"
+  } > "${WORK_DIR}/upstream_info.txt"
+  endlog
 }
 
 # ---------------------------------------------------------------------------
@@ -321,6 +449,14 @@ write_release_notes() {
   LOS_DATE="${LOS_DATE:-$(cat "${WORK_DIR}/los_date.txt")}"
   LOS_FILENAME="${LOS_FILENAME:-$(cat "${WORK_DIR}/los_filename.txt")}"
   AK3_COMMIT="${AK3_COMMIT:-$(cat "${WORK_DIR}/ak3_commit.txt" 2>/dev/null || echo unknown)}"
+  UPSTREAM_BRANCH_USED="${UPSTREAM_BRANCH_USED:-$(sed -n 's/^branch=//p' "${WORK_DIR}/upstream_info.txt" 2>/dev/null | head -1)}"
+  UPSTREAM_SHA="${UPSTREAM_SHA:-$(sed -n 's/^sha=//p' "${WORK_DIR}/upstream_info.txt" 2>/dev/null | head -1)}"
+  UPSTREAM_SYNCED="${UPSTREAM_SYNCED:-$(sed -n 's/^status=//p' "${WORK_DIR}/upstream_info.txt" 2>/dev/null | head -1)}"
+  UPSTREAM_NEW_COMMITS="${UPSTREAM_NEW_COMMITS:-$(sed -n 's/^new_commits=//p' "${WORK_DIR}/upstream_info.txt" 2>/dev/null | head -1)}"
+  UPSTREAM_BRANCH_USED="${UPSTREAM_BRANCH_USED:-unknown}"
+  UPSTREAM_SHA="${UPSTREAM_SHA:-unknown}"
+  UPSTREAM_SYNCED="${UPSTREAM_SYNCED:-disabled}"
+  UPSTREAM_NEW_COMMITS="${UPSTREAM_NEW_COMMITS:-0}"
   cat > "${WORK_DIR}/release/RELEASE_NOTES.md" <<EOF
 ## xpeng ReSukiSU kernel
 
@@ -328,6 +464,7 @@ write_release_notes() {
 |------|-------|
 | Device | ${DEVICE} |
 | ReSukiSU | \`${RESUKISU_DISPLAY}\` |
+| LineageOS upstream | \`LineageOS/android_kernel_motorola_sm7325@${UPSTREAM_BRANCH_USED}\` \`${UPSTREAM_SHA:0:8}\` (${UPSTREAM_SYNCED}, ${UPSTREAM_NEW_COMMITS} new commits) |
 | LineageOS date | \`${LOS_DATE}\` |
 | Base ROM | \`${LOS_FILENAME}\` |
 | AnyKernel3 | [osm0sis/AnyKernel3](https://github.com/osm0sis/AnyKernel3) \`${AK3_COMMIT}\` |
@@ -351,12 +488,13 @@ fastboot flash boot boot-*.img
 fastboot reboot
 \`\`\`
 
-> Built automatically from \`lineage-24.0-ReSukiSU\` with the latest ReSukiSU submodule, latest AnyKernel3 upstream, and the newest official LineageOS boot.img for xpeng.
+> Built automatically from \`lineage-24.0-ReSukiSU\` merged with the latest LineageOS upstream (\`${UPSTREAM_BRANCH_USED}\`), the latest ReSukiSU submodule, latest AnyKernel3 upstream, and the newest official LineageOS boot.img for xpeng.
 EOF
   gh_env RELEASE_NOTES "${WORK_DIR}/release/RELEASE_NOTES.md"
 }
 
 main() {
+  update_upstream
   update_resukisu
   setup_clang
   if [[ "${SKIP_BUILD:-false}" != "true" ]]; then
